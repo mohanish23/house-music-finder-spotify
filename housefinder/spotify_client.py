@@ -3,6 +3,7 @@
 import os
 import random
 
+import requests as _requests
 from dotenv import load_dotenv
 import spotipy
 from spotipy.oauth2 import SpotifyOAuth
@@ -14,10 +15,24 @@ from housefinder.genres import (
     SUBGENRES,
 )
 
+# Ordered section names — must match playlist names in the user's Spotify library
+SET_SECTIONS = ["Openers", "Risers", "Bangers", "Fillers", "Closer"]
+
+# Proportion of total set time allocated to each section
+_SECTION_PROPORTIONS = {
+    "Openers": 0.15,
+    "Risers":  0.20,
+    "Bangers": 0.35,
+    "Fillers": 0.15,
+    "Closer":  0.15,
+}
+
 SCOPES = " ".join([
     "user-library-read",
     "playlist-read-private",
+    "playlist-read-collaborative",
     "user-top-read",
+    "user-read-private",      # required for market resolution on playlist track endpoints
     "playlist-modify-public",
     "playlist-modify-private",
 ])
@@ -159,14 +174,133 @@ class HouseFinderClient:
         except spotipy.SpotifyException as e:
             raise HouseFinderError(f"Failed to fetch user profile: {e}")
 
+    def get_user_playlists(self):
+        """Fetch all playlists from the current user's library (paginated)."""
+        playlists = []
+        try:
+            results = self.sp.current_user_playlists(limit=50)
+            while results:
+                playlists.extend(results["items"])
+                results = self.sp.next(results) if results["next"] else None
+        except spotipy.SpotifyException as e:
+            raise HouseFinderError(f"Failed to fetch playlists: {e}")
+        return playlists
+
+    def _get_playlist_tracks_recent(self, playlist_id, n=20):
+        """Return the n most recently added tracks from a playlist, with duration.
+
+        Uses direct HTTP calls to /playlists/{id} because spotipy's playlist_tracks()
+        hits /playlists/{id}/tracks which returns 403 under Spotify's current API policy.
+        The /playlists/{id} response embeds items under the 'items' key using the new
+        format where each item's track data is in item['item'] (not item['track']).
+        """
+        token = self.sp.auth_manager.get_cached_token()["access_token"]
+        headers = {"Authorization": f"Bearer {token}"}
+        tracks = []
+
+        # Fetch first page via /playlists/{id}
+        url = f"https://api.spotify.com/v1/playlists/{playlist_id}"
+        try:
+            resp = _requests.get(url, headers=headers, timeout=10)
+            resp.raise_for_status()
+            data = resp.json()
+        except Exception as e:
+            raise HouseFinderError(f"Failed to fetch playlist: {e}")
+
+        items_container = data.get("items", {})
+        page_items = items_container.get("items", [])
+        next_url = items_container.get("next")
+
+        def _parse_item(item):
+            track = item.get("item") or item.get("track")  # new format uses 'item'
+            if not track or not track.get("id") or item.get("is_local"):
+                return None
+            return {
+                "id": track["id"],
+                "name": track["name"],
+                "artists": ", ".join(a["name"] for a in track.get("artists", [])),
+                "album": track.get("album", {}).get("name", ""),
+                "uri": track["uri"],
+                "url": track.get("external_urls", {}).get("spotify", ""),
+                "duration_ms": track.get("duration_ms", 0),
+                "added_at": item.get("added_at", ""),
+            }
+
+        for item in page_items:
+            parsed = _parse_item(item)
+            if parsed:
+                tracks.append(parsed)
+
+        # Follow pagination if needed (unlikely for small playlists but correct)
+        try:
+            while next_url:
+                resp = _requests.get(next_url, headers=headers, timeout=10)
+                resp.raise_for_status()
+                page = resp.json()
+                for item in page.get("items", []):
+                    parsed = _parse_item(item)
+                    if parsed:
+                        tracks.append(parsed)
+                next_url = page.get("next")
+        except Exception as e:
+            raise HouseFinderError(f"Failed to fetch playlist page: {e}")
+
+        tracks.sort(key=lambda t: t["added_at"], reverse=True)
+        return tracks[:n]
+
+    def build_weekly_set(self, target_minutes=60):
+        """Build a structured set from the latest tracks across the 5 section playlists.
+
+        Finds playlists named Openers, Risers, Bangers, Fillers, Closers in the
+        user's library, pulls the most recently added tracks from each, and
+        selects enough to fill each section's time budget within target_minutes.
+
+        Returns a dict mapping section name -> ordered list of track dicts.
+        """
+        target_ms = target_minutes * 60 * 1000
+
+        # Locate the 5 playlists by name (case-insensitive fallback)
+        all_playlists = self.get_user_playlists()
+        playlist_map = {p["name"]: p["id"] for p in all_playlists}
+        lower_map = {p["name"].lower(): p["id"] for p in all_playlists}
+        for section in SET_SECTIONS:
+            if section not in playlist_map and section.lower() in lower_map:
+                playlist_map[section] = lower_map[section.lower()]
+
+        missing = [s for s in SET_SECTIONS if s not in playlist_map]
+        if missing:
+            raise HouseFinderError(
+                f"Could not find playlist(s): {', '.join(missing)}. "
+                "Make sure you have playlists named Openers, Risers, Bangers, Fillers, and Closer."
+            )
+
+        set_tracks = {}
+        for section in SET_SECTIONS:
+            budget_ms = int(_SECTION_PROPORTIONS[section] * target_ms)
+            recent = self._get_playlist_tracks_recent(playlist_map[section], n=20)
+            selected = []
+            total = 0
+            for track in recent:
+                selected.append(track)
+                total += track["duration_ms"]
+                if total >= budget_ms:
+                    break
+            set_tracks[section] = selected
+
+        return set_tracks
+
     # --- Playlist operations ---
 
     def create_playlist(self, name, description="", public=True):
-        """Create a new playlist for the current user."""
-        user_id = self.get_current_user_id()
+        """Create a new playlist for the current user via POST /me/playlists."""
         try:
-            result = self.sp.user_playlist_create(
-                user=user_id, name=name, public=public, description=description
+            result = self.sp._post(
+                "me/playlists",
+                payload={
+                    "name": name,
+                    "description": description,
+                    "public": public,
+                },
             )
         except spotipy.SpotifyException as e:
             raise HouseFinderError(f"Failed to create playlist: {e}")
@@ -178,11 +312,14 @@ class HouseFinderClient:
         }
 
     def add_tracks_to_playlist(self, playlist_id, track_uris):
-        """Add tracks to a playlist. Handles batching for >100 tracks."""
+        """Add tracks to a playlist via POST /playlists/{id}/items."""
         try:
             for i in range(0, len(track_uris), 100):
                 batch = track_uris[i : i + 100]
-                self.sp.playlist_add_items(playlist_id, batch)
+                self.sp._post(
+                    f"playlists/{playlist_id}/items",
+                    payload={"uris": batch},
+                )
         except spotipy.SpotifyException as e:
             raise HouseFinderError(f"Failed to add tracks to playlist: {e}")
 

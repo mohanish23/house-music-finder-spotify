@@ -97,3 +97,27 @@ def print_info(message):
 def confirm_action(message):
     """Prompt user for confirmation. Returns True if confirmed."""
     return click.confirm(message)
+
+
+def _format_duration(ms):
+    """Format milliseconds as m:ss."""
+    total_s = ms // 1000
+    return f"{total_s // 60}:{total_s % 60:02d}"
+
+
+def print_set_section(section_name, tracks):
+    """Print a set section header and its tracks with durations."""
+    total_ms = sum(t.get("duration_ms", 0) for t in tracks)
+    header = f"\n── {section_name}  [{_format_duration(total_ms)}] ──"
+    click.echo(click.style(header, bold=True, fg="cyan"))
+
+    if not tracks:
+        click.echo(click.style("  (no tracks)", dim=True))
+        return
+
+    name_w, artist_w, _ = _get_column_widths()
+    rows = [
+        [i, _truncate(t["name"], name_w), _truncate(t["artists"], artist_w), _format_duration(t.get("duration_ms", 0))]
+        for i, t in enumerate(tracks, 1)
+    ]
+    click.echo(tabulate(rows, headers=["#", "Track", "Artist(s)", "Time"], tablefmt="simple"))

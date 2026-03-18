@@ -5,11 +5,12 @@ from datetime import datetime
 import click
 
 from housefinder.genres import SUBGENRES, get_genre_config, get_search_queries
-from housefinder.spotify_client import HouseFinderClient, HouseFinderError
+from housefinder.spotify_client import HouseFinderClient, HouseFinderError, SET_SECTIONS
 from housefinder.display import (
     print_tracks,
     print_artists,
     print_playlists,
+    print_set_section,
     print_json,
     print_success,
     print_error,
@@ -233,6 +234,75 @@ def playlist(ctx, genre, limit, name, description, is_private, dry_run, time_ran
 
     print_success(f"\nCreated playlist '{pl['name']}' with {len(tracks)} tracks!")
     print_success(f"Open in Spotify: {pl['url']}")
+
+
+@cli.command("weekly-set")
+@click.option(
+    "--minutes",
+    type=click.IntRange(30, 180),
+    default=60,
+    help="Target set duration in minutes (default: 60).",
+)
+@click.option("--name", default=None, help="Playlist name (default: auto-generated).")
+@click.option("--private", "is_private", is_flag=True, help="Create as private.")
+@click.option("--dry-run", is_flag=True, help="Preview without saving to Spotify.")
+@click.option("--raw", is_flag=True, help="Output raw JSON.")
+@click.pass_context
+def weekly_set(ctx, minutes, name, is_private, dry_run, raw):
+    """Build a weekly set from your Openers, Risers, Bangers, Fillers, and Closers playlists."""
+    client = _get_client(ctx)
+    print_info(f"Building {minutes}-minute set from your section playlists...")
+
+    try:
+        set_tracks = client.build_weekly_set(target_minutes=minutes)
+    except HouseFinderError as e:
+        print_error(str(e))
+        raise SystemExit(1)
+
+    all_tracks = [t for section in SET_SECTIONS for t in set_tracks.get(section, [])]
+    if not all_tracks:
+        print_info("No tracks found across your section playlists.")
+        return
+
+    if raw:
+        print_json(set_tracks)
+        return
+
+    for section in SET_SECTIONS:
+        print_set_section(section, set_tracks.get(section, []))
+
+    total_ms = sum(t.get("duration_ms", 0) for t in all_tracks)
+    total_min = total_ms // 60000
+    total_sec = (total_ms % 60000) // 1000
+    click.echo()
+    print_info(f"Total: {len(all_tracks)} tracks  |  {total_min}:{total_sec:02d}")
+    click.echo()
+
+    if dry_run:
+        print_info("Dry run — no playlist created.")
+        return
+
+    if not name:
+        now = datetime.now()
+        name = f"Weekly Set — {now.strftime('%b %d, %Y')}"
+
+    if not confirm_action(f"Save '{name}' ({len(all_tracks)} tracks) to Spotify?"):
+        print_info("Cancelled.")
+        return
+
+    try:
+        pl = client.create_playlist(
+            name,
+            description=f"{minutes}-min house set — {datetime.now().strftime('%b %d, %Y')}",
+            public=not is_private,
+        )
+        client.add_tracks_to_playlist(pl["id"], [t["uri"] for t in all_tracks])
+    except HouseFinderError as e:
+        print_error(str(e))
+        raise SystemExit(1)
+
+    print_success(f"\nSaved '{pl['name']}' ({len(all_tracks)} tracks) to Spotify!")
+    print_success(f"Open: {pl['url']}")
 
 
 if __name__ == "__main__":
