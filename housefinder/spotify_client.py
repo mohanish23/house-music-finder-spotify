@@ -8,6 +8,7 @@ from dotenv import load_dotenv
 import spotipy
 from spotipy.oauth2 import SpotifyOAuth, SpotifyOauthError
 
+from housefinder import snapshots
 from housefinder.genres import (
     filter_house_artists,
     get_genre_config,
@@ -328,8 +329,14 @@ class HouseFinderClient:
             "url": result["external_urls"].get("spotify", ""),
         }
 
-    def add_tracks_to_playlist(self, playlist_id, track_uris):
-        """Add tracks to a playlist via POST /playlists/{id}/items."""
+    def add_tracks_to_playlist(self, playlist_id, track_uris, snapshot=True):
+        """Add tracks to a playlist via POST /playlists/{id}/items.
+
+        Auto-snapshots the playlist first so the change can be rolled back
+        with `housefinder restore`.
+        """
+        if snapshot:
+            self.snapshot_playlist(playlist_id, reason="before add")
         try:
             for i in range(0, len(track_uris), 100):
                 batch = track_uris[i : i + 100]
@@ -339,6 +346,81 @@ class HouseFinderClient:
                 )
         except spotipy.SpotifyException as e:
             raise HouseFinderError(f"Failed to add tracks to playlist: {e}")
+
+    # --- Playlist snapshots & safe writes ---
+
+    def get_playlist_tracks(self, playlist_id):
+        """Return ALL tracks of a playlist in playlist order (not recency)."""
+        tracks = []
+        try:
+            results = self.sp.playlist_items(
+                playlist_id, additional_types=("track",), limit=100
+            )
+            while results:
+                for item in results.get("items", []):
+                    t = item.get("item") or item.get("track")
+                    if not t or not t.get("id") or item.get("is_local"):
+                        continue
+                    tracks.append(
+                        {
+                            "id": t["id"],
+                            "name": t["name"],
+                            "artists": ", ".join(
+                                a["name"] for a in t.get("artists", [])
+                            ),
+                            "uri": t["uri"],
+                            "duration_ms": t.get("duration_ms", 0),
+                            "added_at": item.get("added_at", ""),
+                        }
+                    )
+                results = self.sp.next(results) if results.get("next") else None
+        except spotipy.SpotifyException as e:
+            raise HouseFinderError(f"Failed to fetch playlist tracks: {e}")
+        return tracks
+
+    def find_playlist(self, name):
+        """Find a playlist in the user's library by name (case-insensitive).
+
+        Returns {'id', 'name'} or raises HouseFinderError if not found.
+        """
+        for p in self.get_user_playlists():
+            if p and p.get("name", "").strip().lower() == name.strip().lower():
+                return {"id": p["id"], "name": p["name"]}
+        raise HouseFinderError(f"No playlist named {name!r} in your library.")
+
+    def snapshot_playlist(self, playlist_id, reason="manual"):
+        """Save the playlist's current state to .snapshots/. Returns the path."""
+        try:
+            meta = self.sp.playlist(playlist_id)
+            pl_name = meta.get("name", playlist_id)
+        except spotipy.SpotifyException:
+            pl_name = playlist_id
+        tracks = self.get_playlist_tracks(playlist_id)
+        return snapshots.save_snapshot(playlist_id, pl_name, tracks, reason=reason)
+
+    def replace_playlist_items(self, playlist_id, track_uris, snapshot=True):
+        """Replace a playlist's contents (destructive). Auto-snapshots first."""
+        if snapshot:
+            self.snapshot_playlist(playlist_id, reason="before replace")
+        try:
+            self.sp.playlist_replace_items(playlist_id, track_uris[:100])
+            for i in range(100, len(track_uris), 100):
+                self.sp.playlist_add_items(playlist_id, track_uris[i : i + 100])
+        except spotipy.SpotifyException as e:
+            raise HouseFinderError(f"Failed to replace playlist items: {e}")
+
+    def restore_snapshot(self, snapshot_path):
+        """Restore a playlist to a snapshot's track list.
+
+        Saves a fresh safety snapshot of the current state first, so a
+        restore can itself be undone.
+        """
+        data = snapshots.load_snapshot(snapshot_path)
+        playlist_id = data["playlist_id"]
+        uris = [t["uri"] for t in data["tracks"]]
+        self.snapshot_playlist(playlist_id, reason="before restore")
+        self.replace_playlist_items(playlist_id, uris, snapshot=False)
+        return data
 
     # --- Discovery (replaces deprecated recommendations endpoint) ---
 

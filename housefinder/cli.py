@@ -305,5 +305,81 @@ def weekly_set(ctx, minutes, name, is_private, dry_run, raw):
     print_success(f"Open: {pl['url']}")
 
 
+# --- Snapshots ---
+
+
+@cli.command()
+@click.argument("playlist_name")
+@click.pass_context
+def snapshot(ctx, playlist_name):
+    """Save a snapshot of a playlist's current track list."""
+    client = _get_client(ctx)
+    try:
+        pl = client.find_playlist(playlist_name)
+        path = client.snapshot_playlist(pl["id"], reason="manual")
+    except HouseFinderError as e:
+        print_error(str(e))
+        raise SystemExit(1)
+    print_success(f"Snapshot saved: {path}")
+
+
+@cli.command(name="snapshots")
+@click.option("-p", "--playlist", default=None, help="Filter by playlist name.")
+@click.pass_context
+def snapshots_cmd(ctx, playlist):
+    """List saved playlist snapshots (newest first)."""
+    from housefinder import snapshots as snaps
+
+    entries = snaps.list_snapshots(playlist_name=playlist)
+    if not entries:
+        print_info("No snapshots found.")
+        return
+    for i, s in enumerate(entries, 1):
+        print_info(
+            f"{i:>3}. [{s['saved_at']}] {s['playlist_name']}"
+            f"  ({s['track_count']} tracks, {s['reason']})"
+        )
+
+
+@cli.command()
+@click.argument("playlist_name")
+@click.option(
+    "-i", "--index", type=int, default=1,
+    help="Which snapshot to restore (1 = newest, per `housefinder snapshots`).",
+)
+@click.pass_context
+def restore(ctx, playlist_name, index):
+    """Restore a playlist to a previous snapshot."""
+    from housefinder import snapshots as snaps
+
+    client = _get_client(ctx)
+    entries = snaps.list_snapshots(playlist_name=playlist_name)
+    if not entries:
+        print_error(f"No snapshots found for {playlist_name!r}.")
+        raise SystemExit(1)
+    if not 1 <= index <= len(entries):
+        print_error(f"Index {index} out of range (1-{len(entries)}).")
+        raise SystemExit(1)
+
+    target = entries[index - 1]
+    if not confirm_action(
+        f"Restore '{target['playlist_name']}' to snapshot from "
+        f"{target['saved_at']} ({target['track_count']} tracks)? "
+        f"Current state will be snapshotted first"
+    ):
+        print_info("Cancelled.")
+        return
+
+    try:
+        data = client.restore_snapshot(target["file"])
+    except HouseFinderError as e:
+        print_error(str(e))
+        raise SystemExit(1)
+    print_success(
+        f"Restored '{data['playlist_name']}' to {data['saved_at']} "
+        f"({data['track_count']} tracks)."
+    )
+
+
 if __name__ == "__main__":
     cli()

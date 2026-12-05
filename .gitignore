@@ -1,6 +1,7 @@
 .env
 .cache
 .cache-*
+.snapshots/
 __pycache__/
 *.pyc
 *.egg-info/
