@@ -126,16 +126,19 @@ class HouseFinderClient:
         except spotipy.SpotifyException as e:
             raise HouseFinderError(f"Search failed: {e}")
 
+        # Note: artist search results no longer include followers/genres/popularity
+        # under Spotify's current API policy; default them so callers keep working.
         return [
             {
                 "id": a["id"],
                 "name": a["name"],
                 "genres": a.get("genres", []),
-                "followers": a["followers"]["total"],
+                "followers": (a.get("followers") or {}).get("total", 0),
                 "uri": a["uri"],
                 "url": a["external_urls"].get("spotify", ""),
             }
             for a in results["artists"]["items"]
+            if a
         ]
 
     def search_playlists(self, query, limit=10):
@@ -145,16 +148,19 @@ class HouseFinderClient:
         except spotipy.SpotifyException as e:
             raise HouseFinderError(f"Search failed: {e}")
 
+        # Note: playlist search results may contain null entries, and the track
+        # count moved from 'tracks.total' to 'items.total' in the current API.
         return [
             {
                 "id": p["id"],
                 "name": p["name"],
-                "owner": p["owner"]["display_name"],
-                "tracks": p["tracks"]["total"],
+                "owner": (p.get("owner") or {}).get("display_name", "?"),
+                "tracks": (p.get("tracks") or p.get("items") or {}).get("total", 0),
                 "uri": p["uri"],
                 "url": p["external_urls"].get("spotify", ""),
             }
             for p in results["playlists"]["items"]
+            if p
         ]
 
     # --- User data ---
