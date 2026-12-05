@@ -6,7 +6,7 @@ import random
 import requests as _requests
 from dotenv import load_dotenv
 import spotipy
-from spotipy.oauth2 import SpotifyOAuth
+from spotipy.oauth2 import SpotifyOAuth, SpotifyOauthError
 
 from housefinder.genres import (
     filter_house_artists,
@@ -67,23 +67,34 @@ class HouseFinderClient:
             cache_path=".cache",
         )
 
-        # Check if we have a cached token
-        token_info = auth_manager.cache_handler.get_cached_token()
-        if not token_info:
-            # Manual auth flow: user pastes the redirect URL
-            auth_url = auth_manager.get_authorize_url()
-            print(f"\nOpen this URL in your browser:\n{auth_url}\n")
-            print("After clicking Agree, your browser will show an error page.")
-            print("Copy the ENTIRE URL from the address bar and paste it below.\n")
-            response_url = input("Paste URL here: ").strip()
-            code = auth_manager.parse_response_code(response_url)
-            auth_manager.get_access_token(code)
+        # Check if we have a cached token; if not, run the manual auth flow.
+        if not auth_manager.cache_handler.get_cached_token():
+            self._manual_auth(auth_manager)
 
+        self.sp = spotipy.Spotify(auth_manager=auth_manager)
         try:
-            self.sp = spotipy.Spotify(auth_manager=auth_manager)
+            self.sp.me()
+        except SpotifyOauthError:
+            # Refresh token expired (Spotify's 6-month cap) or otherwise
+            # invalid_grant: discard the stale token and re-authenticate.
+            # See https://developer.spotify.com/blog/2026-06-18-refresh-token-expiration
+            if os.path.exists(".cache"):
+                os.remove(".cache")
+            self._manual_auth(auth_manager)
             self.sp.me()
         except spotipy.SpotifyException as e:
             raise HouseFinderError(f"Spotify authentication failed: {e}")
+
+    @staticmethod
+    def _manual_auth(auth_manager):
+        """Manual auth flow: user opens the URL and pastes the redirect back."""
+        auth_url = auth_manager.get_authorize_url()
+        print(f"\nOpen this URL in your browser:\n{auth_url}\n")
+        print("After clicking Agree, your browser will show an error page.")
+        print("Copy the ENTIRE URL from the address bar and paste it below.\n")
+        response_url = input("Paste URL here: ").strip()
+        code = auth_manager.parse_response_code(response_url)
+        auth_manager.get_access_token(code)
 
     # --- Search ---
 
