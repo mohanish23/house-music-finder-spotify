@@ -51,12 +51,10 @@ def print_artists(artists):
         print_info("No artists found.")
         return
 
-    rows = []
-    for i, a in enumerate(artists, 1):
-        genres = ", ".join(a.get("genres", [])[:3]) or "N/A"
-        rows.append([i, a["name"], genres, f"{a['followers']:,}"])
-
-    headers = ["#", "Artist", "Genres", "Followers"]
+    # Spotify no longer returns genres/followers in search results, so those
+    # columns were always "N/A" / "0"; show the link instead.
+    rows = [[i, a["name"], a.get("url", "")] for i, a in enumerate(artists, 1)]
+    headers = ["#", "Artist", "Spotify"]
     click.echo(tabulate(rows, headers=headers, tablefmt="simple"))
 
 
@@ -103,6 +101,49 @@ def _format_duration(ms):
     """Format milliseconds as m:ss."""
     total_s = ms // 1000
     return f"{total_s // 60}:{total_s % 60:02d}"
+
+
+def print_trackdata(tracks, data):
+    """Print a playlist with Camelot key, BPM, energy, crate and Rekordbox status.
+
+    tracks: playlist tracks (name, artists, duration_ms).
+    data: parallel list of TrackDataIndex.lookup() results.
+    """
+    name_w, artist_w, _ = _get_column_widths()
+    rows = []
+    for i, (t, d) in enumerate(zip(tracks, data), 1):
+        if d["file_exists"]:
+            rb = "yes"
+        elif d["in_rekordbox"]:
+            rb = "missing file"
+        else:
+            rb = ""
+        rows.append([
+            i,
+            _truncate(t["name"], name_w),
+            _truncate(t["artists"], artist_w),
+            d["camelot"] or "?",
+            f"{d['bpm']:.0f}" if d["bpm"] else "?",
+            f"{d['energy'] * 100:.0f}" if d["energy"] is not None else "?",
+            ", ".join(d["crates"]),
+            rb,
+            _format_duration(t.get("duration_ms", 0)),
+        ])
+    headers = ["#", "Track", "Artist(s)", "Key", "BPM", "Energy", "Crate", "Rekordbox", "Time"]
+    click.echo(tabulate(rows, headers=headers, tablefmt="simple"))
+
+    n = len(tracks)
+    keyed = sum(1 for d in data if d["camelot"])
+    from_rb = sum(1 for d in data if d["key_source"] == "rekordbox")
+    energy = sum(1 for d in data if d["energy"] is not None)
+    playable = sum(1 for d in data if d["file_exists"])
+    total_ms = sum(t.get("duration_ms", 0) for t in tracks)
+    click.echo()
+    print_info(
+        f"{n} tracks | {_format_duration(total_ms)} | key+BPM known: {keyed}/{n} "
+        f"({from_rb} from Rekordbox, {keyed - from_rb} from Exportify) | "
+        f"energy known: {energy}/{n} | playable in Rekordbox: {playable}/{n}"
+    )
 
 
 def print_set_section(section_name, tracks):

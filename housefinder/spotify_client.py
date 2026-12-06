@@ -424,6 +424,29 @@ class HouseFinderClient:
 
     # --- Discovery (replaces deprecated recommendations endpoint) ---
 
+    def get_taste_profile(self):
+        """Artists ranked by how often they appear in your taste playlists.
+
+        Playlists come from HOUSEFINDER_TASTE_PLAYLISTS (comma-separated),
+        default "Chiller,Next Set". Returns (artist_names, track_ids_you_have).
+        """
+        if getattr(self, "_taste", None) is not None:
+            return self._taste
+        names = os.getenv("HOUSEFINDER_TASTE_PLAYLISTS", "Chiller,Next Set").split(",")
+        counts, have = {}, set()
+        for pl_name in (n.strip() for n in names if n.strip()):
+            try:
+                pl = self.find_playlist(pl_name)
+            except HouseFinderError:
+                continue
+            for t in self.get_playlist_tracks(pl["id"]):
+                have.add(t["id"])
+                for a in t["artists"].split(", "):
+                    counts[a] = counts.get(a, 0) + 1
+        ranked = sorted(counts, key=counts.get, reverse=True)
+        self._taste = (ranked, have)
+        return self._taste
+
     def discover_tracks(self, genre_key="all", limit=10, time_range="medium_term",
                         seed_artists=None, personalize=True):
         """Discover house music tracks using search-based strategies.
@@ -432,23 +455,30 @@ class HouseFinderClient:
         to simulate the deprecated recommendations endpoint.
         """
         all_tracks = []
+        already_have = set()
 
-        # Strategy 1: Personalized — use top artists filtered to house genres
+        # Strategy 1: Personalized — seed from the artists you actually save
+        # in your taste playlists. (The old approach filtered top artists by
+        # genre tags, which Spotify no longer returns, so it matched nothing.)
         if personalize and not seed_artists:
             try:
-                top_artists = self.get_user_top_artists(
-                    time_range=time_range, limit=20
-                )
-                house_artists = filter_house_artists(top_artists)
-
-                for artist in house_artists[:5]:
-                    config = get_genre_config(genre_key)
-                    for kw in config["search_keywords"][:1]:
-                        query = f"{artist['name']} {kw}"
-                        tracks = self.search_tracks(query, limit=10)
-                        all_tracks.extend(tracks)
+                artists, already_have = self.get_taste_profile()
             except HouseFinderError:
-                pass  # Fall through to genre-only search
+                artists = []
+            if artists:
+                # artist:"..." restricts results to tracks BY that artist; a
+                # free-text "Enamour house" also matched e.g. "Enamorá" (pop).
+                for name in random.sample(artists[:15], min(5, len(artists))):
+                    safe = name.replace('"', "")
+                    all_tracks.extend(self.search_tracks(f'artist:"{safe}"', limit=10))
+            else:
+                try:
+                    top = self.get_user_top_artists(time_range=time_range, limit=20)
+                    for artist in filter_house_artists(top)[:5]:
+                        kw = get_genre_config(genre_key)["search_keywords"][0]
+                        all_tracks.extend(self.search_tracks(f"{artist['name']} {kw}", limit=10))
+                except HouseFinderError:
+                    pass  # Fall through to genre-only search
 
         # Strategy 2: Seed-artist-based search
         if seed_artists:
@@ -459,14 +489,15 @@ class HouseFinderClient:
                     tracks = self.search_tracks(query, limit=10)
                     all_tracks.extend(tracks)
 
-        # Strategy 3: Genre keyword + seed artist searches
-        queries = get_search_queries(genre_key)
-        for query in queries[:6]:
-            tracks = self.search_tracks(query, limit=10)
-            all_tracks.extend(tracks)
+        # Strategy 3: Generic genre keyword searches — only as a top-up, since
+        # they pull in mainstream pop that happens to match "house" keywords.
+        fresh = [t for t in _deduplicate_tracks(all_tracks) if t["id"] not in already_have]
+        if len(fresh) < limit:
+            for query in get_search_queries(genre_key)[:6]:
+                all_tracks.extend(self.search_tracks(query, limit=10))
 
-        # Deduplicate
-        all_tracks = _deduplicate_tracks(all_tracks)
+        # Deduplicate, and drop tracks already in your taste playlists
+        all_tracks = [t for t in _deduplicate_tracks(all_tracks) if t["id"] not in already_have]
 
         # Shuffle for variety
         random.shuffle(all_tracks)

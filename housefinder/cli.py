@@ -22,6 +22,49 @@ GENRE_CHOICES = sorted(SUBGENRES.keys()) + ["all"]
 TIME_RANGE_MAP = {"short": "short_term", "medium": "medium_term", "long": "long_term"}
 
 
+def _save_tracks(client, uris, name, description, public, into):
+    """Save tracks to Spotify; return {'name', 'url'} or exit with guidance.
+
+    Spotify refuses playlist *creation* for this app (403) but allows editing,
+    so --into fills an existing playlist (snapshotted first, so restorable).
+    """
+    if into:
+        try:
+            pl = client.find_playlist(into)
+            existing = len(client.get_playlist_tracks(pl["id"]))
+        except HouseFinderError as e:
+            print_error(str(e))
+            raise SystemExit(1)
+        note = f" (replacing its {existing} tracks; snapshot saved first)" if existing else ""
+        if not confirm_action(f"Fill '{pl['name']}' with {len(uris)} tracks{note}?"):
+            print_info("Cancelled.")
+            raise SystemExit(0)
+        try:
+            client.replace_playlist_items(pl["id"], uris)
+        except HouseFinderError as e:
+            print_error(str(e))
+            raise SystemExit(1)
+        return {"name": pl["name"], "url": f"https://open.spotify.com/playlist/{pl['id']}"}
+
+    if not confirm_action(f"Create playlist '{name}' with {len(uris)} tracks?"):
+        print_info("Cancelled.")
+        raise SystemExit(0)
+    try:
+        pl = client.create_playlist(name, description=description, public=public)
+        client.add_tracks_to_playlist(pl["id"], uris, snapshot=False)
+    except HouseFinderError as e:
+        if "403" in str(e):
+            print_error(
+                "Spotify doesn't let this app create playlists.\n"
+                f"  1. In Spotify, create an empty playlist named: {name}\n"
+                f"  2. Re-run this command with: --into \"{name}\""
+            )
+        else:
+            print_error(str(e))
+        raise SystemExit(1)
+    return pl
+
+
 def _get_client(ctx):
     """Lazily initialize the Spotify client on first use."""
     if "client" not in ctx.obj:
@@ -174,6 +217,7 @@ def discover(ctx, genre, limit, time_range, seed_artist, no_personalize, raw):
 @click.option("--description", default="", help="Playlist description.")
 @click.option("--private", "is_private", is_flag=True, help="Create as private.")
 @click.option("--dry-run", is_flag=True, help="Preview without creating.")
+@click.option("--into", default=None, help="Fill this existing playlist instead of creating one.")
 @click.option(
     "--time-range",
     type=click.Choice(["short", "medium", "long"], case_sensitive=False),
@@ -181,7 +225,7 @@ def discover(ctx, genre, limit, time_range, seed_artist, no_personalize, raw):
     help="Listening history window for discovery.",
 )
 @click.pass_context
-def playlist(ctx, genre, limit, name, description, is_private, dry_run, time_range):
+def playlist(ctx, genre, limit, name, description, is_private, dry_run, into, time_range):
     """Build and save a house music playlist to your Spotify account."""
     client = _get_client(ctx)
     sp_time_range = TIME_RANGE_MAP[time_range]
@@ -220,19 +264,10 @@ def playlist(ctx, genre, limit, name, description, is_private, dry_run, time_ran
     if not description:
         description = f"Auto-generated {genre_config['name']} playlist by House Music Finder"
 
-    if not confirm_action(f"Create playlist '{name}' with {len(tracks)} tracks?"):
-        print_info("Cancelled.")
-        return
-
-    try:
-        pl = client.create_playlist(name, description=description, public=not is_private)
-        track_uris = [t["uri"] for t in tracks]
-        client.add_tracks_to_playlist(pl["id"], track_uris)
-    except HouseFinderError as e:
-        print_error(str(e))
-        raise SystemExit(1)
-
-    print_success(f"\nCreated playlist '{pl['name']}' with {len(tracks)} tracks!")
+    pl = _save_tracks(
+        client, [t["uri"] for t in tracks], name, description, not is_private, into
+    )
+    print_success(f"\nSaved {len(tracks)} tracks to '{pl['name']}'!")
     print_success(f"Open in Spotify: {pl['url']}")
 
 
@@ -246,9 +281,10 @@ def playlist(ctx, genre, limit, name, description, is_private, dry_run, time_ran
 @click.option("--name", default=None, help="Playlist name (default: auto-generated).")
 @click.option("--private", "is_private", is_flag=True, help="Create as private.")
 @click.option("--dry-run", is_flag=True, help="Preview without saving to Spotify.")
+@click.option("--into", default=None, help="Fill this existing playlist instead of creating one.")
 @click.option("--raw", is_flag=True, help="Output raw JSON.")
 @click.pass_context
-def weekly_set(ctx, minutes, name, is_private, dry_run, raw):
+def weekly_set(ctx, minutes, name, is_private, dry_run, into, raw):
     """Build a weekly set from your Openers, Risers, Bangers, Fillers, and Closers playlists."""
     client = _get_client(ctx)
     print_info(f"Building {minutes}-minute set from your section playlists...")
@@ -286,23 +322,47 @@ def weekly_set(ctx, minutes, name, is_private, dry_run, raw):
         now = datetime.now()
         name = f"Weekly Set — {now.strftime('%b %d, %Y')}"
 
-    if not confirm_action(f"Save '{name}' ({len(all_tracks)} tracks) to Spotify?"):
-        print_info("Cancelled.")
-        return
+    pl = _save_tracks(
+        client,
+        [t["uri"] for t in all_tracks],
+        name,
+        f"{minutes}-min house set — {datetime.now().strftime('%b %d, %Y')}",
+        not is_private,
+        into,
+    )
+    print_success(f"\nSaved '{pl['name']}' ({len(all_tracks)} tracks) to Spotify!")
+    print_success(f"Open: {pl['url']}")
 
+
+# --- Track data (key / BPM / energy) ---
+
+
+@cli.command()
+@click.argument("playlist_name")
+@click.option("--no-rekordbox", is_flag=True, help="Use only the Crates CSVs.")
+@click.option("--raw", is_flag=True, help="Output raw JSON.")
+@click.pass_context
+def show(ctx, playlist_name, no_rekordbox, raw):
+    """Show a playlist with Camelot key, BPM, energy and Rekordbox status."""
+    from housefinder.trackdata import TrackDataIndex
+    from housefinder.display import print_trackdata
+
+    client = _get_client(ctx)
     try:
-        pl = client.create_playlist(
-            name,
-            description=f"{minutes}-min house set — {datetime.now().strftime('%b %d, %Y')}",
-            public=not is_private,
-        )
-        client.add_tracks_to_playlist(pl["id"], [t["uri"] for t in all_tracks])
+        pl = client.find_playlist(playlist_name)
+        tracks = client.get_playlist_tracks(pl["id"])
     except HouseFinderError as e:
         print_error(str(e))
         raise SystemExit(1)
 
-    print_success(f"\nSaved '{pl['name']}' ({len(all_tracks)} tracks) to Spotify!")
-    print_success(f"Open: {pl['url']}")
+    index = TrackDataIndex(use_rekordbox=not no_rekordbox)
+    data = [index.lookup(t) for t in tracks]
+
+    if raw:
+        print_json([{**t, **d} for t, d in zip(tracks, data)])
+        return
+    click.echo(click.style(f"\n{pl['name']}\n", bold=True, fg="cyan"))
+    print_trackdata(tracks, data)
 
 
 # --- Snapshots ---
