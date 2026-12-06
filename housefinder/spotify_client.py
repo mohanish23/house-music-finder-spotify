@@ -398,6 +398,13 @@ class HouseFinderClient:
         tracks = self.get_playlist_tracks(playlist_id)
         return snapshots.save_snapshot(playlist_id, pl_name, tracks, reason=reason)
 
+    def playlist_item_count(self, playlist_id):
+        """Total items in a playlist as Spotify counts them (incl. local files)."""
+        try:
+            return self.sp.playlist_items(playlist_id, fields="total", limit=1).get("total", 0)
+        except spotipy.SpotifyException as e:
+            raise HouseFinderError(f"Failed to read playlist: {e}")
+
     def replace_playlist_items(self, playlist_id, track_uris, snapshot=True):
         """Replace a playlist's contents (destructive). Auto-snapshots first."""
         if snapshot:

@@ -23,6 +23,11 @@ DEFAULT_CRATES_DIR = os.path.expanduser(
 # HOUSEFINDER_EXPORTS_DIR; drop newer exports in here to refresh data.
 DEFAULT_EXPORTS_DIR = os.path.expanduser("~/Desktop/spotify_playlists")
 CRATE_NAMES = {"Openers", "Risers", "Fillers", "Bangers", "Closer"}
+# Playlists that count as "your DJ library" for bridge suggestions (export
+# file names, underscores for spaces; a trailing * matches a prefix). Liked
+# Songs and friends are left out — too much non-house in there.
+BRIDGE_PLAYLISTS = ["Openers", "Risers", "Fillers", "Bangers", "Closer",
+                    "Chiller", "Next_Set", "Club_Mo*"]
 
 # Camelot wheel. Index = pitch class (0=C ... 11=B).
 _MAJOR_CAMELOT = ["8B", "3B", "10B", "5B", "12B", "7B", "2B", "9B", "4B", "11B", "6B", "1B"]
@@ -105,7 +110,7 @@ def _norm_title(title):
 
 def _norm_artists(artists):
     """'A, B & C feat. D' -> {'a', 'b', 'c', 'd'}."""
-    parts = re.split(r",|&|\bfeat\.?\b|\bft\.?\b|\bx\b|\band\b|/", artists or "", flags=re.I)
+    parts = re.split(r",|;|&|\bfeat\.?\b|\bft\.?\b|\bx\b|\band\b|/", artists or "", flags=re.I)
     names = {" ".join(re.sub(r"[^\w]+", " ", p.lower()).split()) for p in parts}
     names.discard("")
     return names
@@ -152,9 +157,11 @@ def load_crates(crates_dir=None):
                                 "bpm": _float(row.get("Tempo")) or None,
                                 "energy": _float(row.get("Energy")),
                                 "crates": rec["crates"] if rec else [],
+                                "playlists": rec["playlists"] if rec else set(),
                                 "title": row.get("Track Name", ""),
-                                "artists": row.get("Artist Name(s)", ""),
+                                "artists": row.get("Artist Name(s)", "").replace(";", ", "),
                             }
+                    rec["playlists"].add(playlist)
                     if crate and crate not in rec["crates"]:
                         rec["crates"].append(crate)
     return out
@@ -185,11 +192,65 @@ def load_rekordbox():
     return tracks
 
 
+def _in_bridge_pool(playlist):
+    return any(playlist.startswith(p[:-1]) if p.endswith("*") else playlist == p
+               for p in BRIDGE_PLAYLISTS)
+
+
 def _float(v):
     try:
         return float(v)
     except (TypeError, ValueError):
         return None
+
+
+# --- Transition rating ---
+
+SMOOTH, RISKY, CLASH, UNKNOWN = "smooth", "risky", "clash", "unknown"
+_RANK = {SMOOTH: 0, UNKNOWN: 1, RISKY: 2, CLASH: 3}
+
+# BPM change as % of the outgoing track. Under 2.5% you can ride the pitch
+# fader without anyone noticing; past 5% vocals and kicks start to sound off.
+BPM_SMOOTH_PCT, BPM_RISKY_PCT = 2.5, 5.0
+# Energy jumps (0-100 scale) worth flagging. Energy never makes a "clash" —
+# a big lift can be deliberate — it just gets a warning.
+ENERGY_WARN = 20
+
+
+def rate_key(a, b):
+    d = camelot_distance(a, b)
+    if d is None:
+        return UNKNOWN, None
+    return (SMOOTH if d <= 1 else RISKY if d == 2 else CLASH), d
+
+
+def rate_bpm(a, b):
+    if not a or not b:
+        return UNKNOWN, None
+    pct = abs(b - a) / a * 100
+    return (SMOOTH if pct <= BPM_SMOOTH_PCT else RISKY if pct <= BPM_RISKY_PCT else CLASH), pct
+
+
+def rate_energy(a, b):
+    if a is None or b is None:
+        return UNKNOWN, None
+    jump = (b - a) * 100
+    return (RISKY if abs(jump) >= ENERGY_WARN else SMOOTH), jump
+
+
+def rate_transition(a, b):
+    """a, b: lookup() results for consecutive tracks. Worst rating wins."""
+    key, kd = rate_key(a["camelot"], b["camelot"])
+    bpm, pct = rate_bpm(a["bpm"], b["bpm"])
+    energy, jump = rate_energy(a["energy"], b["energy"])
+    known = [r for r in (key, bpm) if r != UNKNOWN]
+    overall = max(known + ([energy] if energy != UNKNOWN else []), key=_RANK.get) if known else UNKNOWN
+    return {
+        "verdict": overall,
+        "key": key, "key_steps": kd,
+        "bpm": bpm, "bpm_pct": pct,
+        "energy": energy, "energy_jump": jump,
+    }
 
 
 # --- Merged index ---
@@ -222,6 +283,37 @@ class TrackDataIndex:
     def match_rekordbox(self, name, artists):
         """Find the Rekordbox track for a Spotify track (title + any shared artist)."""
         return self._match(self._rb_by_title, name, artists, "artists")
+
+    def bridges(self, a, b, exclude_ids=(), limit=2):
+        """Tracks from your exports that turn one clash into two easier mixes.
+
+        Each side may be at most 2 Camelot steps, so this can only help when
+        a and b are 4 or fewer steps apart; bigger jumps need reordering.
+        """
+        if not (a["camelot"] and b["camelot"] and a["bpm"] and b["bpm"]):
+            return []
+        lo_e, hi_e = sorted([a["energy"] or 0, b["energy"] or 1])
+        found = []
+        for tid, rec in self.crates.items():
+            if tid in exclude_ids or not rec["camelot"] or not rec["bpm"]:
+                continue
+            if not any(_in_bridge_pool(p) for p in rec["playlists"]):
+                continue
+            ka, kb = camelot_distance(a["camelot"], rec["camelot"]), camelot_distance(rec["camelot"], b["camelot"])
+            if ka > 2 or kb > 2:
+                continue
+            pa = abs(rec["bpm"] - a["bpm"]) / a["bpm"] * 100
+            pb = abs(b["bpm"] - rec["bpm"]) / rec["bpm"] * 100
+            if pa > BPM_SMOOTH_PCT or pb > BPM_SMOOTH_PCT:
+                continue
+            e = rec["energy"] if rec["energy"] is not None else (lo_e + hi_e) / 2
+            e_off = max(lo_e - e, 0, e - hi_e)  # 0 when energy sits between a and b
+            found.append((ka + kb, e_off, pa + pb, tid, rec))
+        found.sort(key=lambda x: x[:3])
+        return [{"id": tid, "key_steps": (ka, kb), **rec}
+                for (_, _, _, tid, rec), (ka, kb) in
+                ((f, (camelot_distance(a["camelot"], f[4]["camelot"]), camelot_distance(f[4]["camelot"], b["camelot"])))
+                 for f in found[:limit])]
 
     def lookup(self, track):
         """track: dict with 'id', 'name', 'artists'. Returns merged DJ data."""

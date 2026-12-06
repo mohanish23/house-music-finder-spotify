@@ -365,6 +365,136 @@ def show(ctx, playlist_name, no_rekordbox, raw):
     print_trackdata(tracks, data)
 
 
+@cli.command()
+@click.argument("playlist_name")
+@click.option("--no-bridges", is_flag=True, help="Skip bridge-track suggestions for clashes.")
+@click.option("--no-rekordbox", is_flag=True, help="Use only the Exportify CSVs.")
+@click.option("--raw", is_flag=True, help="Output raw JSON.")
+@click.pass_context
+def keycheck(ctx, playlist_name, no_bridges, no_rekordbox, raw):
+    """Rate every transition in a playlist: smooth, risky or clash.
+
+    Looks at Camelot key, BPM change and energy jump between each pair of
+    tracks in playlist order. For clashes it suggests bridge tracks from your
+    own playlists that would mix smoothly between the two.
+    """
+    from housefinder.trackdata import TrackDataIndex, rate_transition, CLASH
+    from housefinder.display import print_keycheck
+
+    client = _get_client(ctx)
+    try:
+        pl = client.find_playlist(playlist_name)
+        tracks = client.get_playlist_tracks(pl["id"])
+    except HouseFinderError as e:
+        print_error(str(e))
+        raise SystemExit(1)
+    if len(tracks) < 2:
+        print_error("Need at least 2 tracks to check transitions.")
+        raise SystemExit(1)
+
+    index = TrackDataIndex(use_rekordbox=not no_rekordbox)
+    data = [index.lookup(t) for t in tracks]
+    ratings = [rate_transition(data[i], data[i + 1]) for i in range(len(tracks) - 1)]
+    in_set = {t["id"] for t in tracks}
+    bridges = {} if no_bridges else {
+        i: index.bridges(data[i], data[i + 1], exclude_ids=in_set)
+        for i, r in enumerate(ratings) if r["verdict"] == CLASH
+    }
+
+    if raw:
+        print_json([
+            {"from": tracks[i]["name"], "to": tracks[i + 1]["name"], **r,
+             "bridges": [{"title": b["title"], "artists": b["artists"], "id": b["id"]} for b in bridges.get(i, [])]}
+            for i, r in enumerate(ratings)
+        ])
+        return
+    click.echo(click.style(f"\n{pl['name']} — transition check\n", bold=True, fg="cyan"))
+    print_keycheck(tracks, data, ratings, bridges)
+
+
+@cli.command()
+@click.argument("playlist_name")
+@click.option("--shape", type=click.Choice(["build", "none"]), default="build", show_default=True,
+              help="build: energy and BPM rise through the set. none: smoothest mixes only.")
+@click.option("--keep-first", is_flag=True, help="Keep the current opening track in place.")
+@click.option("--keep-last", is_flag=True, help="Keep the current closing track in place.")
+@click.option("--apply", "do_apply", is_flag=True, help="Save the new order to Spotify (snapshot first).")
+@click.option("--no-rekordbox", is_flag=True, help="Use only the Exportify CSVs.")
+@click.pass_context
+def reorder(ctx, playlist_name, shape, keep_first, keep_last, do_apply, no_rekordbox):
+    """Re-sort a playlist into the smoothest mixing order. Keeps every track.
+
+    Shows the new order and a before/after transition check. Nothing changes
+    in Spotify unless you pass --apply (and confirm); a snapshot is saved
+    first, so `housefinder restore` can undo it.
+    """
+    from housefinder.trackdata import TrackDataIndex, rate_transition
+    from housefinder.reorder import best_order
+    from housefinder.display import print_keycheck, print_reorder
+
+    client = _get_client(ctx)
+    try:
+        pl = client.find_playlist(playlist_name)
+        tracks = client.get_playlist_tracks(pl["id"])
+    except HouseFinderError as e:
+        print_error(str(e))
+        raise SystemExit(1)
+    if len(tracks) < 3:
+        print_error("Need at least 3 tracks to reorder.")
+        raise SystemExit(1)
+
+    index = TrackDataIndex(use_rekordbox=not no_rekordbox)
+    data = [index.lookup(t) for t in tracks]
+    order = best_order(data, shape=shape, keep_first=keep_first, keep_last=keep_last)
+    new_tracks = [tracks[i] for i in order]
+    new_data = [data[i] for i in order]
+
+    def ratings(d):
+        return [rate_transition(d[i], d[i + 1]) for i in range(len(d) - 1)]
+
+    before, after = ratings(data), ratings(new_data)
+    click.echo(click.style(f"\n{pl['name']} — suggested order\n", bold=True, fg="cyan"))
+    print_reorder(new_tracks, new_data, order)
+    click.echo(click.style("\nTransitions in the new order\n", bold=True))
+    print_keycheck(new_tracks, new_data, after, {})
+
+    def tally(r):
+        return {v: sum(1 for x in r if x["verdict"] == v) for v in ("smooth", "risky", "clash")}
+
+    b, a = tally(before), tally(after)
+    click.echo(click.style(
+        f"\nBefore: {b['smooth']} smooth, {b['risky']} risky, {b['clash']} clash   →   "
+        f"After: {a['smooth']} smooth, {a['risky']} risky, {a['clash']} clash", bold=True))
+
+    if not do_apply:
+        print_info(f'Preview only. To save it: housefinder reorder "{pl["name"]}" --apply'
+                   + (" --keep-first" if keep_first else "") + (" --keep-last" if keep_last else "")
+                   + ("" if shape == "build" else f" --shape {shape}"))
+        return
+    if order == list(range(len(tracks))):
+        print_info("Already in the best order — nothing to change.")
+        return
+    total = client.playlist_item_count(pl["id"])
+    if total != len(tracks):
+        print_error(f"Spotify reports {total} items but only {len(tracks)} are normal tracks "
+                    "(local files or podcasts?). Not saving, so nothing gets dropped.")
+        raise SystemExit(1)
+    if not click.confirm(f"Save this order to '{pl['name']}'? (all {len(tracks)} tracks kept; snapshot saved first)"):
+        print_info("Cancelled.")
+        return
+    try:
+        client.replace_playlist_items(pl["id"], [t["uri"] for t in new_tracks])
+    except HouseFinderError as e:
+        print_error(str(e))
+        raise SystemExit(1)
+    check = client.get_playlist_tracks(pl["id"])
+    if [t["id"] for t in check] == [t["id"] for t in new_tracks]:
+        print_success(f"Saved. '{pl['name']}' now plays in the new order. Undo with: housefinder restore \"{pl['name']}\"")
+    else:
+        print_error("Saved, but the playlist doesn't read back as expected — check it, "
+                    f'and use: housefinder restore "{pl["name"]}" if needed.')
+
+
 # --- Snapshots ---
 
 
